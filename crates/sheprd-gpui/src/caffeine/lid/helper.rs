@@ -4,6 +4,9 @@
 //! that made it exits, and a Mac that stays awake in a bag must not depend on
 //! a clean quit.
 //!
+//! One call does not hold on macOS 27, so the helper sets the state again
+//! five times each second until it lets go.
+//!
 //! The setting is `IOPMrootDomain`'s clamshell sleep state, the one `powerd`
 //! sets for its own lid-closed assertions. Unlike `pmset disablesleep` it
 //! needs no root. It has no public header, so the selector is spelled out.
@@ -11,8 +14,10 @@
 
 use std::{
     ffi::{OsString, c_char, c_void},
-    io::{Read, Write},
+    io::Write,
     process::ExitCode,
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
 };
 
 /// The app's first argument for this process.
@@ -24,6 +29,10 @@ pub(crate) const HOLDS: u8 = b'1';
 /// nonzero to stop lid sleep.
 const SET_CLAMSHELL_SLEEP_STATE: u32 = 12;
 const KERN_SUCCESS: i32 = 0;
+/// How often the helper sets the state again. On macOS 27.3 a Mac slept 5 s
+/// after its lid closed when the state was set once, and stayed awake for the
+/// whole 153 s test when it was set every 200 ms (herdrdev/herdr-core#620).
+const REPEAT: Duration = Duration::from_millis(200);
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -107,14 +116,44 @@ pub(crate) fn run_helper(args: &[OsString]) -> Option<ExitCode> {
     if !domain.stop_lid_sleep(true) {
         return Some(ExitCode::FAILURE);
     }
-    let mut out = std::io::stdout().lock();
-    if out.write_all(&[HOLDS]).and_then(|()| out.flush()).is_ok() {
-        // Blocks until the app closes the pipe or is gone.
-        let _ = std::io::stdin().lock().read_to_end(&mut Vec::new());
+    // The thread owns the sender, so the channel disconnects once the app
+    // closes the pipe or is gone.
+    let (open, closed) = mpsc::channel::<()>();
+    let watching = std::thread::Builder::new()
+        .name("herdr-lid-stdin".into())
+        .spawn(move || {
+            let _open = open;
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        });
+    if watching.is_err() {
+        domain.stop_lid_sleep(false);
+        return Some(ExitCode::FAILURE);
     }
-    Some(if domain.stop_lid_sleep(false) {
+    let mut out = std::io::stdout().lock();
+    let told = out.write_all(&[HOLDS]).and_then(|()| out.flush()).is_ok();
+    let released = hold(
+        |stop| domain.stop_lid_sleep(stop),
+        || told && closed.recv_timeout(REPEAT) == Err(RecvTimeoutError::Timeout),
+    );
+    Some(if released {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
 }
+
+/// Stops lid sleep again each time `still_held` returns true, then allows it
+/// once; whether that last change succeeded. A repeat that fails does not end
+/// the hold: the next one may succeed.
+fn hold(
+    mut stop_lid_sleep: impl FnMut(bool) -> bool,
+    mut still_held: impl FnMut() -> bool,
+) -> bool {
+    while still_held() {
+        stop_lid_sleep(true);
+    }
+    stop_lid_sleep(false)
+}
+
+#[cfg(test)]
+mod tests;

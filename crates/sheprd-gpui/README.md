@@ -1435,7 +1435,9 @@ sign-in page. So a Mac carried away from its network sleeps within about six
 minutes instead of running in a bag. A sleeping Mac checks nothing: it stays
 asleep until its lid opens. A change to the setting applies to a full cup at
 once. A helper process holds lid sleep off and gives it back when the cup is
-emptied or the app quits or crashes. Other systems keep their own lid setting.
+emptied or the app quits or crashes. It sets the state again five times each
+second, because one call does not hold on macOS 27. Other systems keep their
+own lid setting.
 
 Workspaces that run a server show the TCP ports it listens on, as `:3000`
 chips on a line under the workspace's sidebar row and, for the focused
